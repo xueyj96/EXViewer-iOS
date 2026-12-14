@@ -97,18 +97,16 @@ final class DesignConsolidationV122UITests: XCTestCase {
     func testDownloadsAndTorrentUseTheCurrentStackWhileSlowVersionCheckFinishes() {
         let app = launch(["--qa-offline-layout", "--qa-download-version", "--qa-version-slow", "--qa-download-actions"])
         app.buttons["gallery.open.1"].tap()
-        let options = app.buttons["detail.download"]
-        reveal(options, in: app); options.tap()
-        XCTAssertTrue(app.staticTexts["downloads.options.title"].waitForExistence(timeout: 8))
-        XCTAssertTrue(app.buttons["main.tab.library"].isHittable)
-        XCTAssertTrue(app.buttons["downloads.update"].waitForExistence(timeout: 25), "Cancelling a parent page must not leave a shared version check idle")
+        let action = app.buttons["detail.download-action"]
+        let updated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "更新可用"), object: action)
+        XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 25), .completed)
         rotate(app, .landscapeLeft)
+        app.buttons["detail.more"].tap()
         app.buttons["downloads.torrents"].tap()
         XCTAssertTrue(app.staticTexts["torrent.title"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["main.tab.library"].isHittable)
         capture("consolidation.downloads.torrent.landscape")
         app.buttons["BackButton"].tap()
-        app.buttons["downloads.options.close"].tap()
         XCTAssertTrue(app.buttons["detail.more"].waitForExistence(timeout: 8))
     }
     func testLocalListTailsHaveOneContentGapAboveTheFixedBottomBar() {
@@ -149,15 +147,16 @@ final class DesignConsolidationV122UITests: XCTestCase {
         app.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).doubleTap()
         XCTAssertTrue(app.buttons["返回阅读"].waitForExistence(timeout: 8))
         let readerDetails = app.descendants(matching: .any)["reader.details"].firstMatch
-        let options = readerDetails.buttons["detail.download"]
+        XCTAssertTrue(readerDetails.exists)
+        let options = app.buttons["detail.more"].firstMatch
         let tree = XCTAttachment(string: app.debugDescription); tree.name = "reader-detail-tree"; tree.lifetime = .keepAlways; add(tree)
         capture("consolidation.reader.detail")
         XCTAssertTrue(options.waitForExistence(timeout: 8))
         XCTAssertTrue(options.isEnabled)
+        rotate(app, .landscapeLeft)
         options.tap()
         XCTAssertTrue(app.buttons["downloads.torrents"].waitForExistence(timeout: 8))
         XCTAssertFalse(app.buttons["main.tab.library"].isHittable)
-        rotate(app, .landscapeLeft)
         app.buttons["downloads.torrents"].tap()
         let export = app.buttons["torrent.export"]
         XCTAssertTrue(export.waitForExistence(timeout: 8))
@@ -170,7 +169,6 @@ final class DesignConsolidationV122UITests: XCTestCase {
         XCTAssertTrue(share.waitForNonExistence(timeout: 8))
         XCTAssertTrue(export.isHittable)
         app.buttons["BackButton"].tap()
-        app.buttons["downloads.options.close"].tap()
         rotate(app, .portrait)
         reveal(app.buttons["返回阅读"], in: app)
         app.buttons["返回阅读"].tap()

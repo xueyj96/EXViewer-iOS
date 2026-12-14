@@ -310,6 +310,7 @@ actor MediaRepository {
     private var epochs: [String: UUID] = [:]
     private struct FlightKey: Hashable { let owner: String; let url: URL; let epoch: UUID }
     private struct Consumer {
+        let destination: URL?
         let demand: MediaRequestDemand
         let observer: UUID
         let progressObserver: UUID
@@ -373,6 +374,10 @@ actor MediaRepository {
             ReaderNetworkMetrics.record(request.id, phase: "cache-hit", priority: request.priority)
             return target
         }
+        return try await joinTransfer(key: key, request: request, destination: nil)
+    }
+
+    private func joinTransfer(key: FlightKey, request: MediaRequestDemand, destination: URL?) async throws -> URL {
         guard flights[key] != nil || flights.count < 80 else { throw RequestFailure.queueFull }
         let consumerID = UUID()
         return try await withTaskCancellationHandler {
@@ -389,17 +394,15 @@ actor MediaRepository {
                 let progressObserver = sharedDemand.observeProgressSnapshot { [weak request] snapshot in
                     request?.acceptForwardedProgress(snapshot, token: progressBindingToken)
                 }
-                flight.consumers[consumerID] = Consumer(demand: request, observer: observer,
+                flight.consumers[consumerID] = Consumer(destination: destination, demand: request, observer: observer,
                                                         progressObserver: progressObserver,
                                                         progressBindingToken: progressBindingToken,
                                                         continuation: continuation)
                 refreshPriority(key: key, flightID: flight.id)
                 if flight.task == nil {
                     flight.task = Task {
-                        let result: Result<URL, Error>
-                        do { result = .success(try await self.transfer(url: url, owner: owner, epoch: epoch, request: sharedDemand)) }
-                        catch { result = .failure(error) }
-                        self.complete(key: key, flightID: flightID, result: result)
+                        do { try await self.transfer(key: key, flightID: flightID, request: sharedDemand) }
+                        catch { self.complete(key: key, flightID: flightID, result: .failure(error)) }
                     }
                 }
             }
@@ -422,13 +425,15 @@ actor MediaRepository {
     private func complete(key: FlightKey, flightID: UUID, result: Result<URL, Error>) {
         guard let flight = flights[key], flight.id == flightID else { return }
         flights.removeValue(forKey: key)
-        for consumer in flight.consumers.values {
-            consumer.demand.removeObserver(consumer.observer)
-            consumer.demand.endProgressForwarding(token: consumer.progressBindingToken)
-            flight.demand.removeProgressObserver(consumer.progressObserver)
-            consumer.continuation.resume(with: result)
-        }
+        for consumer in flight.consumers.values { finish(consumer, in: flight, result: result) }
         flight.consumers.removeAll()
+    }
+
+    private func finish(_ consumer: Consumer, in flight: Flight, result: Result<URL, Error>) {
+        consumer.demand.removeObserver(consumer.observer)
+        consumer.demand.endProgressForwarding(token: consumer.progressBindingToken)
+        flight.demand.removeProgressObserver(consumer.progressObserver)
+        consumer.continuation.resume(with: result)
     }
     private func target(for url: URL, owner: String) -> URL {
         let directory = directory(owner: owner)
@@ -475,7 +480,8 @@ actor MediaRepository {
         }
         pendingCacheTouches[owner, default: [:]][path] = now
     }
-    private func transfer(url: URL, owner: String, epoch: UUID, request: MediaRequestDemand) async throws -> URL {
+    private func transfer(key: FlightKey, flightID: UUID, request: MediaRequestDemand) async throws {
+        let owner = key.owner, url = key.url
         let queued = ProcessInfo.processInfo.systemUptime
         request.reportProgress(MediaLoadProgress(phase: .queued))
         ReaderNetworkMetrics.record(request.id, phase: "queue-start", priority: request.priority)
@@ -485,23 +491,48 @@ actor MediaRepository {
         ReaderNetworkMetrics.record(request.id, phase: "queue", started: queued, priority: request.priority)
         defer { Task { await gate.release(priority: lease) } }
         try Task.checkCancellation()
-        guard epochs[owner] == epoch else { throw CancellationError() }
-        let directory = directory(owner: owner), target = target(for: url, owner: owner)
-        // Another completed consumer may have filled the cache while queued.
-        if Self.cachedImageExists(at: target) {
-            touch(target, owner: owner)
-            request.reportProgress(MediaLoadProgress(phase: .ready))
-            return target
-        }
-        let temporary = try await FileTransfer(limit: 64_000_000, client: transferClient).fetch(url, request: request)
+        guard let flight = flights[key], flight.id == flightID else { throw CancellationError() }
+        let hasManual = flight.consumers.values.contains { $0.destination != nil }
+        let temporary = try await FileTransfer(limit: hasManual ? nil : 64_000_000, client: transferClient)
+            .fetch(url, request: request)
         defer { try? FileManager.default.removeItem(at: temporary) }
         let preview = await StaticCoverImageCache.decode(file: temporary, maxPixelSize: 64)
         try Task.checkCancellation()
-        guard epochs[owner] == epoch else { throw CancellationError() }
         guard preview != nil else { throw ViewerError.unsupported }
-        try commitBrowseFile(temporary, target: target, directory: directory, owner: owner)
-        request.reportProgress(request.progress.replacingPhase(.ready))
-        return target
+        // A cancelled reader must not stop a download, and a failed offline
+        // write must not prevent the reader from using the same response.
+        let readers = flight.consumers.filter { $0.value.destination == nil }
+        var source = temporary
+        if !readers.isEmpty {
+            let result = Result<URL, Error> {
+                guard epochs[owner] == key.epoch else { throw CancellationError() }
+                if hasManual, try temporary.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 > 64_000_000 {
+                    throw ViewerError.tooLarge
+                }
+                let target = target(for: url, owner: owner)
+                try commitBrowseFile(temporary, target: target, directory: directory(owner: owner), owner: owner)
+                source = target
+                request.reportProgress(request.progress.replacingPhase(.ready))
+                return target
+            }
+            for (id, consumer) in readers {
+                flight.consumers.removeValue(forKey: id)
+                finish(consumer, in: flight, result: result)
+            }
+        }
+        flights.removeValue(forKey: key)
+        guard !flight.consumers.isEmpty else { return }
+        let readable = Self.isDecodableImage(at: source)
+        for consumer in flight.consumers.values {
+            let result = Result<URL, Error> {
+                guard readable, let destination = consumer.destination else { throw ViewerError.unsupported }
+                let copy = source != temporary || flight.consumers.count > 1
+                try persistManualFile(source, destination: destination, copying: copy)
+                return destination
+            }
+            finish(consumer, in: flight, result: result)
+        }
+        flight.consumers.removeAll()
     }
 
     private func commitBrowseFile(_ temporary: URL, target: URL, directory: URL, owner: String) throws {
@@ -547,12 +578,19 @@ actor MediaRepository {
     }
 
     /// Associate the page with its completed image for cache-to-offline promotion.
-    /// This bounded hint stays in memory; a miss uses the normal page resolver.
+    /// Disk hints contain only digests. An evicted image or slot collision is a normal miss.
     func pageFile(for image: URL, page: URL, scope: PageReadScope, request: MediaRequestDemand) async throws -> URL {
         let owner = scope.owner
         let epoch = epochs[owner] ?? UUID(); epochs[owner] = epoch
         let file = try await self.file(for: image, owner: owner, request: request)
         if epochs[owner] == epoch {
+            if let slot = pageSlot(page, scope: scope), file.deletingLastPathComponent().standardizedFileURL == directory(owner: owner).standardizedFileURL {
+                let bytes = slot.key + Data(file.lastPathComponent.utf8)
+                if (try? Data(contentsOf: slot.url)) != bytes {
+                    try? FileManager.default.createDirectory(at: slot.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? bytes.write(to: slot.url, options: .atomic)
+                }
+            }
             pageSources[PageCacheKey(scope: scope, page: page)] = PageSource(image: image, epoch: epoch, date: Date())
             if pageSources.count > 1_024, let oldest = pageSources.min(by: { $0.value.date < $1.value.date })?.key {
                 pageSources.removeValue(forKey: oldest)
@@ -561,10 +599,25 @@ actor MediaRepository {
         return file
     }
 
+    // Direct-mapped, bounded to 8192 slots per owner. Never scan the cache on startup.
+    private func pageSlot(_ page: URL, scope: PageReadScope) -> (key: Data, url: URL)? {
+        guard let namespace = scope.diskNamespace else { return nil }
+        let key = Data(SHA256.hash(data: namespace + Data(page.absoluteString.utf8)))
+        let slot = (Int(key[0]) << 5) | (Int(key[1]) >> 3)
+        return (key, directory(owner: scope.owner).appendingPathComponent(".pages-v1/\(slot)"))
+    }
+
     private func cachedPagePath(_ page: URL, scope: PageReadScope) -> URL? {
         let key = PageCacheKey(scope: scope, page: page)
-        guard let source = pageSources[key], epochs[scope.owner] == source.epoch else { return nil }
-        return target(for: source.image, owner: scope.owner)
+        if let source = pageSources[key], epochs[scope.owner] == source.epoch {
+            return target(for: source.image, owner: scope.owner)
+        }
+        guard let slot = pageSlot(page, scope: scope),
+              let bytes = try? Data(contentsOf: slot.url), bytes.count == 96, bytes.starts(with: slot.key),
+              bytes.suffix(64).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
+        let file = directory(owner: scope.owner).appendingPathComponent(String(decoding: bytes.suffix(64), as: UTF8.self))
+        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return file
     }
 
     func cachedPage(_ page: URL, scope: PageReadScope) -> URL? {
@@ -599,18 +652,17 @@ actor MediaRepository {
             return true
         }
         if try useLocalFile() { return destination }
-        guard allowNetwork else { throw ViewerError.imageLimit }
-        let lease = try await gate.acquire(request: request)
-        defer { Task { await gate.release(priority: lease) } }
-        if try useLocalFile() { return destination }
-        let temporary = try await FileTransfer(limit: nil, client: transferClient).fetch(url, request: request)
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        try Task.checkCancellation()
-        guard Self.isDecodableImage(at: temporary) else { throw ViewerError.unsupported }
-        if !Self.isDecodableImage(at: destination) {
-            try persistManualFile(temporary, destination: destination, copying: false)
+        let epoch = epochs[owner] ?? UUID()
+        epochs[owner] = epoch
+        let key = FlightKey(owner: owner, url: url, epoch: epoch)
+        guard allowNetwork || flights[key] != nil else { throw ViewerError.imageLimit }
+        do {
+            return try await joinTransfer(key: key, request: request, destination: destination)
+        } catch ViewerError.tooLarge where allowNetwork {
+            // A reader-initiated transfer has a size ceiling. Offline copies do not.
+            try Task.checkCancellation()
+            return try await joinTransfer(key: key, request: request, destination: destination)
         }
-        return destination
     }
 
     private func persistManualFile(_ source: URL, destination: URL, copying: Bool) throws {
@@ -654,14 +706,9 @@ actor MediaRepository {
         epochs[owner] = UUID()
         pageSources = pageSources.filter { $0.key.scope.owner != owner }
         for (key, flight) in flights.filter({ $0.key.owner == owner }) {
-            flights.removeValue(forKey: key); flight.task?.cancel()
-            for consumer in flight.consumers.values {
-                consumer.demand.removeObserver(consumer.observer)
-                consumer.demand.endProgressForwarding(token: consumer.progressBindingToken)
-                flight.demand.removeProgressObserver(consumer.progressObserver)
-                consumer.continuation.resume(throwing: CancellationError())
+            for (id, consumer) in flight.consumers where consumer.destination == nil {
+                cancelConsumer(key: key, id: id)
             }
-            flight.consumers.removeAll()
         }
         let directory = directory(owner: owner)
         try browseCachePins.withOwnerCleared(owner: owner) {

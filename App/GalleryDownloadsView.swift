@@ -3,24 +3,43 @@ import UIKit
 import CryptoKit
 import ExViewerCore
 
+extension DownloadRecord {
+    var canPause: Bool { status == .waiting || status == .downloading }
+    var controlTitle: String {
+        if canPause { return "暂停下载" }
+        return requiresRetry ? "重试下载" : "继续下载"
+    }
+    var controlSymbol: String {
+        if canPause { return "pause.fill" }
+        return requiresRetry ? "arrow.clockwise" : "play.fill"
+    }
+}
+
 enum GalleryDownloadState {
-    case ready, downloading(DownloadRecord), retry(DownloadRecord), saved, update(GalleryOfflineUpdate)
+    case ready, downloading(DownloadRecord), retry(DownloadRecord), saved(DownloadRecord), update(GalleryOfflineUpdate)
 
     var title: String {
         switch self {
         case .ready: "离线下载"
-        case .downloading(let record): record.status == .waiting ? "等待下载" : "正在下载"
-        case .retry: "重试下载"
+        case .downloading(let record):
+            if record.status == .waiting { "等待下载" }
+            else if let fraction = record.downloadFraction { "\(min(99, Int(fraction * 100)))%" }
+            else { "正在下载" }
+        case .retry(let record): record.controlTitle
         case .saved: "下载完成"
         case .update: "更新可用"
         }
     }
 
+    var actionTitle: String {
+        if case .downloading(let record) = self { return record.controlTitle }
+        return title
+    }
+
     var symbol: String {
         switch self {
         case .ready: "arrow.down.to.line"
-        case .downloading: "arrow.down.circle"
-        case .retry: "arrow.clockwise"
+        case .downloading(let record), .retry(let record): record.controlSymbol
         case .saved: "checkmark.circle"
         case .update: "arrow.triangle.2.circlepath"
         }
@@ -53,13 +72,13 @@ enum GalleryDownloadState {
         }
         let known = records.filter { related.contains($0.gallery.ref) }
         let target = related.max { $0.gid < $1.gid } ?? reference
-        if known.contains(where: { $0.gallery.ref == target && $0.status == .complete }) { return .saved }
+        if let saved = known.first(where: { $0.gallery.ref == target && $0.status == .complete }) { return .saved(saved) }
         if let active = known.filter({ $0.status == .waiting || $0.status == .downloading })
             .max(by: { $0.gallery.ref.gid < $1.gallery.ref.gid }) {
             return .downloading(active)
         }
-        if let failed = known.first(where: { $0.gallery.ref == target && $0.requiresRetry }) {
-            return .retry(failed)
+        if let stopped = known.first(where: { $0.gallery.ref == target && ($0.status == .paused || $0.status == .failed) }) {
+            return .retry(stopped)
         }
         if let old = known.filter({ $0.status == .complete && $0.gallery.ref.gid < target.gid })
             .max(by: { $0.gallery.ref.gid < $1.gallery.ref.gid })?.gallery.ref {
@@ -162,100 +181,6 @@ extension View {
         } message: { _ in
             Text("新版下载完整且阅读结束后移除旧副本")
         }
-    }
-}
-
-struct GalleryDownloadsView: View {
-    let gallery: Gallery
-    @ObservedObject var versions: GalleryDownloadVersions
-    @EnvironmentObject private var session: SiteSession
-    @EnvironmentObject private var library: LibraryStore
-    @EnvironmentObject private var downloads: DownloadManager
-    @Environment(\.dismiss) private var dismiss
-    @State private var pendingUpdate: GalleryOfflineUpdate?
-
-    private var query: GalleryDownloadVersions.Query? {
-        GalleryDownloadVersions.query(for: gallery.ref, library: library, session: session)
-    }
-
-    var body: some View {
-        List {
-            Text(gallery.title).lineLimit(2).foregroundStyle(.secondary)
-                .accountPageCard(compactRows: true)
-            downloadAction(for: versions.downloadState(for: gallery.ref, library: library, session: session))
-            NavigationLink { GalleryTorrentsView(gallery: gallery, session: session) } label: {
-                Label("BT 种子", systemImage: "point.3.connected.trianglepath.dotted")
-                    .downloadOptionTarget()
-            }
-            .accessibilityIdentifier("downloads.torrents")
-            .accountPageCard(compactRows: true)
-        }
-        .accountSubpageContent()
-        .appNavigationChrome(backButton: true, showsToolbarBackButton: false)
-        .appToast(message: library.download(for: gallery.ref)?.error, identifier: "downloads.error")
-        .floatingPageHeader("下载方式", identifier: "downloads.options", pinned: true) {
-            Button { dismiss() } label: { Label("返回", systemImage: "chevron.left") }.buttonStyle(FeedHeaderButtonStyle())
-                .accessibilityIdentifier("downloads.options.close")
-        } trailing: {
-            EmptyView()
-        }
-        .task(id: query) { await versions.refresh(gallery, query: query, session: session) }
-        .confirmOfflineUpdate($pendingUpdate) { update in
-            if downloads.enqueueUpdate(update, from: gallery) { dismiss() }
-        }
-    }
-
-    @ViewBuilder private func downloadAction(for state: GalleryDownloadState) -> some View {
-        switch state {
-        case .ready:
-            Button { if downloads.enqueue(gallery) { dismiss() } } label: {
-                Label("保存到本地", systemImage: state.symbol)
-                    .downloadOptionTarget()
-            }.accessibilityIdentifier("downloads.save").accountPageCard(compactRows: true)
-        case .downloading:
-            Label(state.title, systemImage: state.symbol).foregroundStyle(.secondary)
-                .accessibilityValue(state.progress).accountPageCard(compactRows: true)
-        case .retry(let record):
-            Button { if downloads.enqueue(record.gallery) { dismiss() } } label: {
-                Label(state.title, systemImage: state.symbol)
-                    .downloadOptionTarget()
-            }.accessibilityIdentifier("downloads.save").accessibilityValue(state.progress)
-                .accountPageCard(compactRows: true)
-        case .saved:
-            Label(state.title, systemImage: state.symbol).foregroundStyle(.secondary)
-                .accountPageCard(compactRows: true)
-            switch versions.phase(for: query) {
-            case .checking: ProgressView("检查画廊新版…").accountPageCard(compactRows: true)
-            case .failed(let reason):
-                Text(reason).font(.caption).foregroundStyle(.secondary).accountPageCard()
-                retryVersionCheck
-            case .ready(let links) where links?.latest == nil:
-                retryVersionCheck
-            default: EmptyView()
-            }
-        case .update(let update):
-            Button { pendingUpdate = update } label: {
-                Label("更新离线副本", systemImage: state.symbol).downloadOptionTarget()
-            }
-                .accessibilityIdentifier("downloads.update")
-                .accountPageCard(compactRows: true)
-        }
-    }
-
-    private var retryVersionCheck: some View {
-        Button {
-            Task { await versions.refresh(gallery, query: query, session: session, force: true) }
-        } label: {
-            Label("检查新版", systemImage: "arrow.clockwise").downloadOptionTarget()
-        }
-        .disabled(AppMode.qa).accountPageCard(compactRows: true)
-    }
-}
-
-private extension View {
-    func downloadOptionTarget() -> some View {
-        frame(maxWidth: .infinity, minHeight: FeedChrome.compactFormRowHeight, alignment: .leading)
-            .contentShape(Rectangle())
     }
 }
 

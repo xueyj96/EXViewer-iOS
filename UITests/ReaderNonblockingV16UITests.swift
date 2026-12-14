@@ -66,6 +66,7 @@ final class ReaderNonblockingV16UITests: XCTestCase {
         app.coordinate(withNormalizedOffset: .init(dx: 0.82, dy: 0.5)).tap()
         let pending = loadingPlaceholder(2, app: app)
         XCTAssertTrue(pending.waitForExistence(timeout: 3))
+        XCTAssertEqual(pending.value as? String, "加载中")
         XCTAssertEqual(app.buttons["reader.page"].label, "2 / 12")
 
         app.sliders["reader.progress"].adjust(toNormalizedSliderPosition: 1)
@@ -79,7 +80,9 @@ final class ReaderNonblockingV16UITests: XCTestCase {
         let app = openReader(["--qa-reader-paging", "--qa-prefetch=0", "--qa-metadata-ms=5500"])
         turnNext(app, to: 2, timeout: 4)
         dragForward(app)
-        XCTAssertTrue(loadingPlaceholder(3, app: app).waitForExistence(timeout: 3))
+        let pending = loadingPlaceholder(3, app: app)
+        XCTAssertTrue(pending.waitForExistence(timeout: 3))
+        XCTAssertEqual(pending.value as? String, "加载中")
         XCTAssertEqual(app.buttons["reader.page"].label, "3 / 12")
         waitForLoadedPage(3, app: app)
         XCTAssertTrue(loadingPlaceholder(3, app: app).waitForNonExistence(timeout: 3))

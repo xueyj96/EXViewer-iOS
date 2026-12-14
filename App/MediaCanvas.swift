@@ -223,7 +223,7 @@ final class ImageCanvasView: UIView, UIScrollViewDelegate {
         decodeDemand = MediaRequestDemand(priority: animate ? .foreground : .prefetch)
         let demand = decodeDemand
         isAccessibilityElement = false; accessibilityIdentifier = "media.loading"
-        retryButton.isHidden = true; statusLabel.text = "正在显示图片…"; statusLabel.isHidden = false
+        retryButton.isHidden = true; statusLabel.text = ReaderStatusAppearance.loadingText; statusLabel.isHidden = false
         loadingIndicator.startAnimating(); updateAccessibilityValue()
         loadTask = Task { @MainActor [weak self] in
             do {

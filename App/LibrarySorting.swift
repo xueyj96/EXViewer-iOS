@@ -103,11 +103,13 @@ enum LibrarySorting {
         ordered(values, order: order, title: { $0.gallery.title }, date: { $0.date })
     }
     static func galleries(_ values: [Gallery], order: LibrarySortOrder, history: [ReadingRecord]) -> [Gallery] {
-        let dates = latestDates(history)
+        guard order != .original, values.count > 1 else { return values }
+        let dates = order == .title ? [:] : latestDates(history)
         return ordered(values, order: order, title: { $0.title }, date: { dates[$0.id] })
     }
     static func downloads(_ values: [DownloadRecord], order: LibrarySortOrder, history: [ReadingRecord]) -> [DownloadRecord] {
-        let dates = latestDates(history)
+        guard order != .original, values.count > 1 else { return values }
+        let dates = order == .title ? [:] : latestDates(history)
         return ordered(values, order: order, title: { $0.gallery.title }, date: { dates[$0.id] })
     }
     private static func latestDates(_ values: [ReadingRecord]) -> [String: Date] {

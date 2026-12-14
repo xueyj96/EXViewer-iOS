@@ -520,7 +520,7 @@ struct LibraryGalleryCard<Cover: View>: View {
     var pageCount: Int? = nil
     let context: String
     var selected: Bool? = nil
-    var actionSymbol = "chevron.right"
+    var actionSymbol: String? = "chevron.right"
     var progress: CGFloat = 0
     @ViewBuilder let cover: () -> Cover
 
@@ -540,11 +540,15 @@ struct LibraryGalleryCard<Cover: View>: View {
             .font(FeedChrome.DetailCard.metadataFont)
             .lineLimit(1).truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: selected.map { $0 ? "checkmark.circle.fill" : "circle" } ?? actionSymbol)
+            if let symbol = selected.map({ $0 ? "checkmark.circle.fill" : "circle" }) ?? actionSymbol {
+                Image(systemName: symbol)
                 .font(FeedChrome.labelFont)
                 .foregroundStyle(selected == true ? Color.accentColor : Color.secondary)
                 .frame(width: 24)
                 .accessibilityHidden(true)
+            } else {
+                Color.clear.frame(width: FeedChrome.rowHeight)
+            }
         }
         .padding(FeedChrome.sectionSpacing)
         .frame(maxWidth: .infinity, minHeight: LibraryCardMetrics.height, alignment: .leading)

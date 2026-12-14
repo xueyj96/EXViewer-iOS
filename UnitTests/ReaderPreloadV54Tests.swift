@@ -16,14 +16,27 @@ import ExViewerCore
         static func count(_ key: String) -> Int { lock.lock(); defer { lock.unlock() }; return counts[key] ?? 0 }
         override func startLoading() {
             guard let url = request.url else { return }
-            let key = (url.host ?? "") + url.path
+            let key = (url.host ?? "") + url.path + (url.query.map { "?" + $0 } ?? "")
             Self.lock.lock(); Self.counts[key, default: 0] += 1; Self.lock.unlock()
             if url.host == "preload.fixture.hath.network", url.path == "/page-2.png" {
                 client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)); return
             }
             let data: Data
             let contentType: String
-            if url.host == "e-hentai.org" {
+            if url.host == "e-hentai.org", url.path.hasPrefix("/g/54/jump") {
+                let requested = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                    .first(where: { $0.name == "p" })?.value.flatMap(Int.init) ?? 0
+                let chunk = requested == 6 ? 4 : requested
+                let links = (1...3).map { "<a href='/s/fixture/54-\(chunk * 3 + $0)'>Page</a>" }.joined()
+                data = Data("""
+                    <html><body><h1 id="gn">Jump fixture</h1>
+                    <table id="gdd"><tr><td class="gdt1">Length:</td><td class="gdt2">27 pages</td></tr></table>
+                    <div id="gdt">\(links)</div>
+                    <table class="ptt"><tr><td><a href="?p=\(chunk + 1)">Next</a></td></tr></table>
+                    </body></html>
+                    """.utf8)
+                contentType = "text/html; charset=utf-8"
+            } else if url.host == "e-hentai.org" {
                 let index = url.lastPathComponent
                 data = Data("<html><body><img id='img' src='https://preload.fixture.hath.network/page-\(index).png'></body></html>".utf8)
                 contentType = "text/html; charset=utf-8"
@@ -34,6 +47,38 @@ import ExViewerCore
             client?.urlProtocolDidFinishLoading(self)
         }
         override func stopLoading() { }
+    }
+
+    func testSinglePageJumpValidatesTargetAndKeepsSequentialCursor() async throws {
+        FixtureProtocol.reset()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [FixtureProtocol.self]
+        let session = SiteSession(qa: true, configuration: configuration, searchInterval: 0)
+        let library = LibraryStore(qa: true)
+        let reference = GalleryRef(site: .eh, gid: 54, token: "jump")
+        let gallery = Gallery(ref: reference, title: "Jump fixture", pages: 27)
+        let key = "e-hentai.org" + reference.url.path
+        let model = ReaderModel(qa: false)
+        await model.load(gallery: gallery, offline: false, session: session, library: library)
+        XCTAssertEqual(model.pages.map(\.index), [1, 2, 3])
+        let originalCursor = try XCTUnwrap(model.next)
+
+        let jumped = await model.jumpToSinglePage(14, gallery: gallery, session: session, library: library)
+        XCTAssertTrue(jumped)
+        XCTAssertEqual(model.singlePage(at: 14)?.index, 14)
+        XCTAssertEqual(model.singlePages.map(\.index), [1, 2, 3, 13, 14, 15])
+        XCTAssertEqual(model.pages.map(\.index), [1, 2, 3])
+        XCTAssertEqual(model.next, originalCursor)
+        XCTAssertEqual(FixtureProtocol.count(key + "?p=4"), 1)
+        XCTAssertEqual(FixtureProtocol.count(key + "?p=1"), 0)
+
+        let incorrectChunk = await model.jumpToSinglePage(20, gallery: gallery, session: session, library: library)
+        XCTAssertFalse(incorrectChunk)
+        XCTAssertNil(model.singlePage(at: 20))
+        XCTAssertEqual(model.next, originalCursor)
+        await model.more(gallery: gallery, session: session, library: library)
+        XCTAssertEqual(model.pages.map(\.index), Array(1...6))
+        XCTAssertEqual(FixtureProtocol.count(key + "?p=1"), 1)
     }
 
     func testRealPageParserTransferAndDiskCacheKeepHealthyFutureImagesAfterOneImageFails() async throws {

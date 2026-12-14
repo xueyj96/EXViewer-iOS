@@ -403,7 +403,8 @@ struct LibraryView: View {
         .init(owner: library.owner, defaults: AppMode.qa ? UserDefaults(suiteName: LibrarySortPreferences.qaSuite)! : .standard)
     }
     private var visibleDownloads: [DownloadRecord] {
-        library.snapshot.downloads.filter { downloadFilter.includes($0.status) }
+        let records = library.snapshot.downloads
+        return downloadFilter == .all ? records : records.filter { downloadFilter.includes($0.status) }
     }
     private var localIDs: Set<String> {
         scope == 3 ? Set(visibleDownloads.map(\.id)) : Set(readLaterVisible.map(\.id))
@@ -444,7 +445,11 @@ struct LibraryView: View {
             endLocalSelection()
         }
         .onChange(of: isActive) { _, active in if !active { endLocalSelection() } }
-        .onChange(of: localIDs) { _, ids in localSelection.updateLoadedIDs(ids) }
+        .onChange(of: localIDs) { _, ids in
+            localSelection.updateLoadedIDs(ids)
+            if selectingLocal && ids.isEmpty { endLocalSelection() }
+            else if localSelection.selectedIDs.isEmpty { confirmingLocalRemoval = false }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if selectingLocal && isActive {
                 LibraryBatchToolbar(source: localSource, summary: localSelection.summary, busy: removingDownloads,
@@ -554,14 +559,14 @@ struct LibraryView: View {
 
     private var downloadsSection: some View {
         LazyVStack(alignment: .leading, spacing: FeedChrome.contentSpacing) {
-            if !visibleDownloads.isEmpty {
-                let records = LibrarySorting.downloads(visibleDownloads, order: sortOrders[.downloads] ?? .original,
+            let visible = visibleDownloads
+            if !visible.isEmpty {
+                let records = LibrarySorting.downloads(visible, order: sortOrders[.downloads] ?? .original,
                                                        history: library.snapshot.history)
                 LibraryCardRows(items: records, cover: { record in
                     record.coverSource(in: library)
                 }) { record in
                     downloadRow(record)
-                        .accessibilityIdentifier("library.download.item.\(record.gallery.ref.gid)")
                 }
             }
         }.padding(.horizontal, FeedChrome.contentInset)
@@ -570,35 +575,41 @@ struct LibraryView: View {
     }
 
     @ViewBuilder private func downloadRow(_ record: DownloadRecord) -> some View {
+        let identifier = "library.download.item.\(record.gallery.ref.gid)"
         if selectingLocal {
             SelectableDownloadRow(record: record, store: localSelection, entry: localSelection.entry(for: record.id))
+                .accessibilityIdentifier(identifier)
         } else {
-            Group {
-                if record.status == .complete {
-                    Button {
-                        guard edgeTouches?.blocksGalleryActions != true else { return }
-                        presentation?.readOffline(record.gallery)
-                    } label: {
-                        DownloadRowLabel(record: record)
-                    }
-                } else {
-                    Button {
-                        guard edgeTouches?.blocksGalleryActions != true else { return }
-                        if record.canPause { downloads.pause(record.id) }
-                        else { downloads.enqueue(record.gallery) }
-                    } label: { DownloadRowLabel(record: record) }
-                }
-            }
+            Button {
+                guard edgeTouches?.blocksGalleryActions != true else { return }
+                if record.status == .complete { presentation?.readOffline(record.gallery) }
+                else { presentation?.read(record.gallery, nil, nil) }
+            } label: { DownloadRowLabel(record: record) }
             .buttonStyle(.plain)
             .highPriorityGesture(LongPressGesture(minimumDuration: 0.55).onEnded { _ in
                 guard edgeTouches?.blocksGalleryActions != true else { return }
                 beginLocalSelection(record.id)
             })
+            .accessibilityIdentifier(identifier)
             .accessibilityValue(record.accessibleDownloadStatus)
-            .accessibilityHint(record.status == .complete ? "轻点打开离线阅读，长按选择" :
-                                record.requiresRetry ? [record.error, "轻点重试，长按选择"].compactMap { $0 }.joined(separator: "。") :
-                                record.canPause ? "轻点暂停，长按选择" : "轻点继续，长按选择")
+            .accessibilityHint("轻点阅读，长按选择")
             .accessibilityAction(named: Text("选择并管理")) { beginLocalSelection(record.id) }
+            .overlay(alignment: .trailing) {
+                if record.status != .complete {
+                    Button {
+                        guard edgeTouches?.blocksGalleryActions != true else { return }
+                        if record.canPause { downloads.pause(record.id) }
+                        else { downloads.enqueue(record.gallery) }
+                    } label: {
+                        Image(systemName: record.controlSymbol)
+                            .frame(width: FeedChrome.rowHeight - 24, height: FeedChrome.rowHeight)
+                    }
+                    .buttonStyle(AppActionButtonStyle())
+                    .accessibilityLabel(record.controlTitle)
+                    .accessibilityIdentifier("library.download.control.\(record.gallery.ref.gid)")
+                    .padding(.trailing, FeedChrome.sectionSpacing)
+                }
+            }
             .disabled(removingDownloads)
             .allowsHitTesting(edgeTouches?.blocksGalleryActions != true)
         }
@@ -646,7 +657,6 @@ struct LibraryView: View {
 }
 
 private extension DownloadRecord {
-    var canPause: Bool { status == .waiting || status == .downloading }
     var accessibleDownloadStatus: String {
         guard status != .complete else { return downloadStatus }
         if let pageCount, pageCount > 0 {
@@ -680,22 +690,12 @@ private struct DownloadRowLabel: View {
     var selected: Bool? = nil
     @EnvironmentObject private var library: LibraryStore
 
-    private var symbol: String {
-        if record.status == .complete { return "chevron.right" }
-        if record.requiresRetry { return "arrow.clockwise" }
-        return record.canPause ? "pause.fill" : "play.fill"
-    }
-
-    private var progress: CGFloat {
-        if record.status == .complete { return 1 }
-        guard let pageCount = record.pageCount, pageCount > 0 else { return 0 }
-        return min(1, CGFloat(record.completed.count) / CGFloat(pageCount))
-    }
-
     var body: some View {
+        let record = library.liveDownload(self.record)
         LibraryGalleryCard(gallery: record.gallery, pageCount: record.pageCount,
-                           context: "画廊 #\(record.gallery.ref.gid)", selected: selected,
-                           actionSymbol: symbol, progress: progress) {
+                           context: record.accessibleDownloadStatus, selected: selected,
+                           actionSymbol: record.status == .complete ? "chevron.right" : nil,
+                           progress: record.status == .complete ? 1 : record.downloadFraction ?? 0) {
             cover
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)

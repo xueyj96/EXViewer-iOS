@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import ExViewerCore
 
 struct ReadingRecord: Codable, Identifiable, Equatable, Sendable {
@@ -16,6 +17,10 @@ struct DownloadRecord: Codable, Identifiable {
     var error: String?
     var replaces: GalleryRef? = nil
     var id: String { gallery.id }
+    var downloadFraction: CGFloat? {
+        guard let count = total ?? gallery.pages, count > 0 else { return nil }
+        return min(1, CGFloat(completed.count) / CGFloat(count))
+    }
     var requiresRetry: Bool { status == .failed || (status == .paused && error != nil) }
 }
 struct LibrarySnapshot: Codable {
@@ -62,6 +67,17 @@ private struct RecentSearchFile: Codable {
     struct ReadLaterNotice: Identifiable { let id = UUID(); let text: String }
     @Published private(set) var readLaterNotice: ReadLaterNotice?
     @Published private var durableSnapshot = LibrarySnapshot()
+    // Page completions invalidate only the views observing this job. Structural
+    // changes and durable checkpoints still publish the complete snapshot.
+    @Observable fileprivate final class JobProgress { var revision = 0 }
+    private var progressByID: [String: JobProgress] = [:]
+    private var liveDownloads: [DownloadRecord]?
+    func liveDownload(_ record: DownloadRecord) -> DownloadRecord {
+        guard record.status == .downloading else { return record }
+        if progressByID[record.id] == nil { progressByID[record.id] = JobProgress() }
+        _ = progressByID[record.id]?.revision
+        return liveDownloads?.first { $0.id == record.id } ?? record
+    }
     private var liveHistory: [ReadingRecord]?
     // Read-after-remember stays immediate, without broadcasting a whole
     // LibraryStore update for each continuous-reading page boundary.
@@ -69,9 +85,17 @@ private struct RecentSearchFile: Codable {
         get {
             var value = durableSnapshot
             if let liveHistory { value.history = liveHistory }
+            if let liveDownloads { value.downloads = liveDownloads }
             return value
         }
-        set { liveHistory = nil; durableSnapshot = newValue }
+        set {
+            liveHistory = nil
+            liveDownloads = nil
+            progressByID = progressByID.filter { id, _ in
+                newValue.downloads.contains { $0.id == id && $0.status == .downloading }
+            }
+            durableSnapshot = newValue
+        }
     }
     @Published private(set) var recentSearches: [RecentSearchRecord] = []
     @Published private(set) var searchHistoryError: String?
@@ -403,7 +427,9 @@ private struct RecentSearchFile: Codable {
             // The files are already durable. Keep the live count responsive
             // while leaving the next atomic snapshot write to the checkpoint.
             guard error == nil, let index = snapshot.downloads.firstIndex(where: { $0.id == record.id }) else { return }
-            snapshot.downloads[index] = record
+            if liveDownloads == nil { liveDownloads = durableSnapshot.downloads }
+            liveDownloads?[index] = record
+            progressByID[record.id]?.revision &+= 1
             return
         }
         commit { value in

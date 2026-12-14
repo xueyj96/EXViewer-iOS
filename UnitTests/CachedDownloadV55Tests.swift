@@ -263,7 +263,7 @@ final class CachedDownloadV55Tests: XCTestCase {
         upgrade.status = .downloading
         XCTAssertEqual(state(newest, [original, upgrade]).title, "正在下载")
         upgrade.status = .paused
-        XCTAssertEqual(state(old, [original, upgrade]).title, "更新可用")
+        XCTAssertEqual(state(old, [original, upgrade]).title, "继续下载")
         upgrade.status = .complete
         upgrade.replaces = nil
         XCTAssertEqual(state(old, [upgrade], olderPage).title, "下载完成")
@@ -624,6 +624,26 @@ final class CachedDownloadV55Tests: XCTestCase {
         print("OFFLINE_TRAFFIC limit=\(DownloadLoadPolicy.configuredConcurrency(defaults: defaults)) pages=\(record.completed.count) peak=\(sample.peak) seconds=\(ProcessInfo.processInfo.systemUptime - started)")
     }
 
+    @MainActor func testFailedSparseFileFallsBackToOnlineLocatorWithoutDeletingDownload() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = LibraryStore(qa: true, storageRoot: root)
+        var gallery = Gallery(ref: .init(site: .eh, gid: 55, token: "sample"), title: "Partial", pages: 3)
+        gallery.tagsComplete = true
+        let directory = library.offlineDirectory(gallery)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("page-3.media")
+        try Images.png.prefix(8).write(to: file)
+        library.updateDownload(.init(gallery: gallery, status: .paused, completed: [3: "page-3.media"], total: 3))
+        let model = ReaderModel(qa: false)
+        XCTAssertTrue(model.useDownloadedSinglePage(3, gallery: gallery, library: library))
+        let sparse = try XCTUnwrap(model.singlePage(at: 3))
+        XCTAssertTrue(model.rejectLocalFile(file, for: sparse))
+        XCTAssertNil(model.singlePage(at: 3))
+        XCTAssertFalse(model.useDownloadedSinglePage(3, gallery: gallery, library: library))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
     @MainActor func testNormalReaderEntryUsesCompleteLocalCopyBeforeNetwork() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -657,6 +677,7 @@ final class CachedDownloadV55Tests: XCTestCase {
         override func startLoading() {
             let url = request.url!
             Self.lock.lock(); Self.hits[url.path, default: 0] += 1; Self.lock.unlock()
+            if url.path == "/shared.png" { Thread.sleep(forTimeInterval: 0.15) }
             let isPage = url.path.hasPrefix("/s/")
             let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: [
                 "Content-Type": isPage ? "text/html" : "image/png"
@@ -708,6 +729,96 @@ final class CachedDownloadV55Tests: XCTestCase {
         let config = URLSessionConfiguration.ephemeral; config.protocolClasses = [Images.self]
         return (MediaRepository(root: root.appendingPathComponent("Browse"), configuration: config), root, config)
     }
+    @MainActor func testPartialDownloadDoesNotSkipMissingPages() {
+        let pages = [1, 2, 4, 5].map { GalleryPage(index: $0, url: image) }
+        XCTAssertEqual(ReaderModel.contiguousPrefix(pages).map(\.index), [1, 2])
+        XCTAssertTrue(ReaderModel.contiguousPrefix(Array(pages.dropFirst())).isEmpty)
+    }
+
+    @MainActor func testLivePageProgressIsImmediateWithoutPublishingWholeLibrary() throws {
+        let store = LibraryStore(qa: true)
+        let gallery = Gallery(ref: .init(site: .eh, gid: 831, token: "fixture"), title: "Progress", pages: 8)
+        var job = DownloadRecord(gallery: gallery, status: .downloading, total: 8)
+        store.updateDownload(job)
+        let initial = try XCTUnwrap(store.download(for: gallery.ref))
+        var events = 0
+        let subscription = store.objectWillChange.sink { events += 1 }
+        defer { subscription.cancel() }
+        for page in 1...7 {
+            job.completed[page] = "page"
+            store.updateDownload(job, checkpoint: false)
+            XCTAssertEqual(store.liveDownload(initial).completed.count, page)
+            XCTAssertEqual(store.download(for: gallery.ref)?.completed.count, page)
+        }
+        XCTAssertEqual(events, 0)
+        job.status = .paused
+        store.updateDownload(job)
+        XCTAssertGreaterThan(events, 0)
+        XCTAssertEqual(store.download(for: gallery.ref)?.completed.count, 7)
+    }
+
+    @MainActor func testPrefetchedPageSurvivesRestartOnlyWithinMatchingNamespace() async throws {
+        let (repo, root, config) = setup()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = SiteSession(qa: true).pageReadScope
+        var second = SiteSession(qa: true).pageReadScope
+        let file = try await repo.pageFile(for: image, page: page, scope: first, request: MediaRequestDemand(priority: .prefetch))
+        let restarted = MediaRepository(root: root.appendingPathComponent("Browse"), configuration: config)
+        let hit = await restarted.cachedPage(page, scope: second)
+        XCTAssertEqual(hit, file)
+        XCTAssertEqual(Images.count(), 1)
+        second.diskNamespace = Data("changed".utf8)
+        let miss = await restarted.cachedPage(page, scope: second)
+        XCTAssertNil(miss)
+        try await restarted.clear(owner: first.owner)
+        let cleared = await restarted.cachedPage(page, scope: first)
+        XCTAssertNil(cleared)
+    }
+
+    func testSharedImageSurvivesEitherConsumerCancelling() async throws {
+        for cancelReader in [true, false] {
+            let (repo, root, _) = setup()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let url = image.deletingLastPathComponent().appendingPathComponent("shared.png")
+            let target = root.appendingPathComponent("Offline/page-1.media")
+            let manual = Task { try await repo.saveManual(url: url, owner: "owner-a", destination: target) }
+            let reader = Task { try await repo.file(for: url, owner: "owner-a") }
+            for _ in 0..<100 where Images.count() == 0 { try await Task.sleep(for: .milliseconds(5)) }
+            let cancelled = cancelReader ? reader : manual
+            cancelled.cancel()
+            let surviving = try await (cancelReader ? manual : reader).value
+            XCTAssertEqual(try Data(contentsOf: surviving), Images.png)
+            do { _ = try await cancelled.value; XCTFail("Expected cancellation") }
+            catch is CancellationError { }
+            XCTAssertEqual(Images.count(), 1)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: target.path), cancelReader)
+        }
+    }
+
+    func testReaderAndDownloadShareOneTransferInEitherOrder() async throws {
+        for manualFirst in [true, false] {
+            let (repo, root, _) = setup()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let url = image.deletingLastPathComponent().appendingPathComponent("shared.png")
+            let target = root.appendingPathComponent("Offline/page-1.media")
+            let first = Task {
+                if manualFirst { return try await repo.saveManual(url: url, owner: "owner-a", destination: target) }
+                return try await repo.file(for: url, owner: "owner-a")
+            }
+            for _ in 0..<100 where Images.count() == 0 { try await Task.sleep(for: .milliseconds(5)) }
+            let second: URL
+            if manualFirst { second = try await repo.file(for: url, owner: "owner-a") }
+            else { second = try await repo.saveManual(url: url, owner: "owner-a", destination: target) }
+            let initial = try await first.value
+            XCTAssertNotEqual(initial, second)
+            XCTAssertEqual(try Data(contentsOf: initial), Images.png)
+            XCTAssertEqual(try Data(contentsOf: second), Images.png)
+            XCTAssertEqual(Images.count(), 1)
+            try await repo.clear(owner: "owner-a")
+            XCTAssertEqual(try Data(contentsOf: target), Images.png)
+        }
+    }
+
     func testSeenPageCopiesCachedBytesWithoutASecondRequestAndSurvivesCacheClear() async throws {
         let (repo, root, _) = setup(); defer { try? FileManager.default.removeItem(at: root) }
         let cache = try await repo.pageFile(for: image, page: page, scope: scopeA, request: MediaRequestDemand(priority: .foreground))

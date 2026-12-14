@@ -126,14 +126,12 @@ final class DetailActionLayoutV32UITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["子页面兼容检查通过"].waitForExistence(timeout: 15))
         app.buttons["official-web.close"].tap()
 
-        let options = app.buttons["detail.download"]
-        XCTAssertTrue(options.waitForExistence(timeout: 5))
-        if !options.isHittable { app.swipeUp() }
-        options.tap()
-        XCTAssertTrue(app.staticTexts["下载方式"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["downloads.save"].exists)
-        XCTAssertTrue(app.buttons["downloads.torrents"].exists)
-        app.buttons["downloads.options.close"].tap()
+        app.buttons["detail.more"].tap()
+        let torrents = app.buttons["downloads.torrents"]
+        XCTAssertTrue(torrents.waitForExistence(timeout: 5))
+        torrents.tap()
+        XCTAssertTrue(app.staticTexts["torrent.title"].waitForExistence(timeout: 5))
+        app.buttons["BackButton"].tap()
         XCTAssertTrue(app.staticTexts["画廊详情"].waitForExistence(timeout: 5))
         XCTAssertTrue(original.exists)
     }
@@ -160,14 +158,12 @@ final class DetailActionLayoutV32UITests: XCTestCase {
         capturePreview("detail-landscape-favorite-editor", app: app)
         app.buttons["favorite.editor.cancel"].tap()
 
-        let options = app.buttons["detail.download"]
-        for _ in 0..<5 { if options.isHittable { break }; app.swipeUp() }
-        XCTAssertTrue(options.isHittable)
-        options.tap()
-        XCTAssertTrue(app.buttons["downloads.save"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["downloads.torrents"].isHittable)
-        capturePreview("detail-landscape-download-options", app: app)
-        app.buttons["downloads.options.close"].tap()
+        app.buttons["detail.more"].tap()
+        let torrents = app.buttons["downloads.torrents"]
+        XCTAssertTrue(torrents.waitForExistence(timeout: 5))
+        torrents.tap()
+        XCTAssertTrue(app.staticTexts["torrent.title"].waitForExistence(timeout: 5))
+        app.buttons["BackButton"].tap()
         XCTAssertTrue(app.staticTexts["画廊详情"].waitForExistence(timeout: 5))
     }
 
@@ -359,12 +355,10 @@ final class DetailActionLayoutV32UITests: XCTestCase {
             }
             let site = app.descendants(matching: .any)["detail.site-card"].firstMatch
             let sitePage = site.buttons["detail.site-page"]
-            let siteDownload = site.buttons["detail.download"]
             XCTAssertEqual(sitePage.frame.minX - site.frame.minX, 4, accuracy: 1)
             XCTAssertEqual(sitePage.frame.minY - site.frame.minY, 4, accuracy: 1)
-            XCTAssertEqual(site.frame.maxX - siteDownload.frame.maxX, 4, accuracy: 1)
-            XCTAssertEqual(siteDownload.frame.minY - sitePage.frame.maxY, 4, accuracy: 1)
-            XCTAssertEqual(site.frame.maxY - siteDownload.frame.maxY, 4, accuracy: 1)
+            XCTAssertEqual(site.frame.maxX - sitePage.frame.maxX, 4, accuracy: 1)
+            XCTAssertEqual(site.frame.maxY - sitePage.frame.maxY, 4, accuracy: 1)
             if extra.contains("--qa-detail-long-tag") {
                 let group = tags.descendants(matching: .any)["detail.tags.group.character"].firstMatch
                 let title = group.staticTexts["角色："]

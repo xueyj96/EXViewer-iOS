@@ -1,0 +1,34 @@
+{
+  "version": "1.1.0",
+  "build": 180,
+  "previous_public_build": 178,
+  "verification": {
+    "core": {
+      "passed": 85,
+      "failed": 0
+    },
+    "app_units": {
+      "passed": 478,
+      "failed": 0
+    },
+    "simulator_ui": {
+      "distinct_passed": 3,
+      "failed": 0,
+      "scope": [
+        "Start offline download from gallery detail",
+        "Retry a failed job from detail and library",
+        "Jump while an adjacent page is loading"
+      ]
+    },
+    "phone": {
+      "configuration": "Release",
+      "signature_verified": true,
+      "overlay_installed": false,
+      "launch_verified": false
+    }
+  },
+  "limits": [
+    "Phone data continuity and real network performance not yet measured",
+    "The public IPA requires personal signing"
+  ]
+}

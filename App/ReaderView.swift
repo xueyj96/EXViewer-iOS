@@ -143,14 +143,21 @@ struct ReaderView: View {
               !readerTouched, !returnDragging, !progressHUD, !findingPage, !userScrolling, !draggingCanvas, !singleTurn.isDraggingOrSettling else { return nil }
         return controlsIdleRevision
     }
+    private var holdingSparsePage: Bool {
+        mode == ReaderMode.continuous.rawValue && !model.singlePageWindows.isEmpty &&
+            !model.pages.contains { $0.index == current } && model.singlePage(at: current) != nil
+    }
+
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
                 GeometryReader { geometry in
                     ZStack {
                         if mode == ReaderMode.continuous.rawValue {
-                            if model.pages.isEmpty {
-                                ReaderLoadingPage(index: current, metadata: true,
+                            if holdingSparsePage {
+                                singlePageContent(current)
+                            } else if model.pages.isEmpty {
+                                ReaderLoadingPage(index: current,
                                                   failure: model.loading ? nil : model.error,
                                                   retry: offline ? nil : retryOpeningMetadata,
                                                   retryIdentifier: "reader.metadata.retry",
@@ -197,7 +204,8 @@ struct ReaderView: View {
                     await model.load(gallery: gallery, offline: offline, session: session, library: library,
                                      openingDetail: openingDetail, resumeAt: historyPage)
                     guard !Task.isCancelled, isCurrent(context) else { return }
-                    if let restored = model.restoredPage {
+                    if let restored = model.restoredPage,
+                       mode == ReaderMode.singlePage.rawValue || model.pages.contains(restored.page) {
                         let page = restored.page.index
                         var transaction = Transaction(); transaction.disablesAnimations = true
                         withTransaction(transaction) {
@@ -233,6 +241,7 @@ struct ReaderView: View {
                     }
                 }
                 .onChange(of: model.pages) { _, _ in updateMedia() }
+                .onChange(of: model.singlePageWindows) { _, _ in updateMedia() }
                 .onChange(of: model.loading) { _, loading in if !loading { updateMedia() } }
                 .onChange(of: media.files) { _, files in
                     presentations = presentations.filter { files[$0.key] == $0.value.file && abs($0.key - current) <= 1 }
@@ -267,7 +276,17 @@ struct ReaderView: View {
                 .onChange(of: model.total) { _, total in if let total { progressTarget = min(progressTarget, Double(max(1, total))) } }
                 .onChange(of: mode) { _, newMode in
                     progressHUD = false; pageZoomed = false; cancelPageAnimation()
-                    if newMode == ReaderMode.continuous.rawValue { let page = current; Task { await seek(page) } }
+                    updateMedia()
+                    seekRevision = UUID()
+                    findingPage = false
+                    if newMode == ReaderMode.continuous.rawValue {
+                        let page = current, intent = seekRevision
+                        Task {
+                            await seek(page, expectedIntent: intent)
+                            guard seekRevision == intent, current == page, holdingSparsePage else { return }
+                            mode = ReaderMode.singlePage.rawValue
+                        }
+                    }
                 }
                 .onChange(of: storedDirection) { _, _ in
                     progressHUD = false; pageZoomed = false; cancelPageAnimation()
@@ -535,15 +554,15 @@ struct ReaderView: View {
     }
 
     @ViewBuilder private func singlePageContent(_ index: Int) -> some View {
-        if let page = model.pages.first(where: { $0.index == index }) {
+        if let page = model.singlePage(at: index) {
             pageCanvas(page)
         } else {
-            let opening = model.pages.isEmpty
+            let opening = model.pages.isEmpty && model.singlePageWindows.isEmpty
             let failure = index != current || model.loading ? nil :
                 (opening ? model.error : offline ? "离线副本中没有这一页" : singleMetadataError)
             let retry: (() -> Void)? = offline ? nil :
                 (opening ? retryOpeningMetadata : model.next == nil ? nil : retrySinglePageMetadata)
-            ReaderLoadingPage(index: index, metadata: true,
+            ReaderLoadingPage(index: index,
                               failure: failure, retry: retry,
                               retryIdentifier: opening ? "reader.metadata.retry" : nil,
                               interactions: canvasInteractions)
@@ -582,8 +601,14 @@ struct ReaderView: View {
     }
 
     private func recoverResumeImage(_ page: GalleryPage, file: URL, context: ReadingContext) {
-        guard isCurrent(context), media.files[page.index] == file,
-              model.discardRestoredPage(page, file: file) else { return }
+        guard isCurrent(context), media.files[page.index] == file else { return }
+        if !offline, model.localPage(page.index, gallery: gallery, library: library)?.url == file,
+           model.rejectLocalFile(file, for: page) {
+            if !page.url.isFileURL { media.retryInvalidFile(page: page.index, file: file) }
+            updateMedia()
+            return
+        }
+        guard model.discardRestoredPage(page, file: file) else { return }
         MediaRepository.shared.releasePinnedFiles(context: context.id)
         Task {
             await MediaRepository.shared.discardUndecodableBrowseFile(file, owner: context.owner)
@@ -680,7 +705,8 @@ struct ReaderView: View {
         let presentingResume = model.restoredPage?.page.index == current && presentations[current] == nil
         let scope = ReaderMediaScope(galleryID: gallery.id, owner: context.owner,
                                      generation: context.generation, context: context.id)
-        media.update(scope: scope, pages: model.pages, current: current,
+        let pages = (mode == ReaderMode.singlePage.rawValue || holdingSparsePage) ? model.singlePages : model.pages
+        media.update(scope: scope, pages: pages, current: current,
                      prefetchCount: presentingResume ? 0 : prefetchCount, downloadConcurrency: downloadConcurrency,
                      preview: singleTurn.requestedNeighbor,
                      validateCachedFile: { FileManager.default.fileExists(atPath: $0.path) },
@@ -716,6 +742,10 @@ struct ReaderView: View {
             return page.url
         }
         if page.url.isFileURL { return page.url }
+        // The queue may have saved this page since the reader opened.
+        if let saved = model.localPage(page.index, gallery: gallery, library: library) {
+            return saved.url
+        }
         if let restored = model.restoredPage, restored.page == page,
            FileManager.default.fileExists(atPath: restored.file.path) {
             demand.reportProgress(MediaLoadProgress(phase: .ready))
@@ -738,7 +768,7 @@ struct ReaderView: View {
         guard scenePhase != .background, !offline, prefetchCount > 0, !media.prefetchPaused, !findingPage, !model.loading, model.error == nil,
               automaticMetadataTask == nil, singleMetadataTask == nil,
               let cursor = model.next, cursor != automaticMetadataCursor,
-              let last = model.pages.last?.index, last - current <= prefetchCount + 1 else { return }
+              let last = model.pages.last?.index, current <= last, last - current <= prefetchCount + 1 else { return }
         automaticMetadataCursor = cursor
         let revision = UUID(); automaticMetadataRevision = revision
         automaticMetadataTask = Task {
@@ -751,8 +781,8 @@ struct ReaderView: View {
 
     private var neededSingleMetadataTarget: Int? {
         guard mode == ReaderMode.singlePage.rawValue else { return nil }
-        if !model.pages.contains(where: { $0.index == current }) { return current }
-        if let target = singleTurn.requestedNeighbor, !model.pages.contains(where: { $0.index == target }) { return target }
+        if model.singlePage(at: current) == nil { return current }
+        if let target = singleTurn.requestedNeighbor, model.singlePage(at: target) == nil { return target }
         return nil
     }
 
@@ -763,7 +793,9 @@ struct ReaderView: View {
             singleMetadataRevision = UUID(); singleMetadataTask?.cancel(); singleMetadataTask = nil
             singleMetadataAttemptedTarget = nil; singleMetadataError = nil
         }
-        guard !offline, let target, singleMetadataTask == nil, !model.loading,
+        guard !offline, let target, singleMetadataTask == nil else { return }
+        if model.useDownloadedSinglePage(target, gallery: gallery, library: library) { return }
+        guard !model.loading,
               singleMetadataAttemptedTarget != target else { return }
         guard model.next != nil else {
             if !model.pages.isEmpty { singleMetadataError = "第 \(target) 页信息载入失败 请重试" }
@@ -772,25 +804,27 @@ struct ReaderView: View {
         singleMetadataAttemptedTarget = target
         let revision = UUID(); singleMetadataRevision = revision
         singleMetadataTask = Task {
+            let jumped = await model.jumpToSinglePage(target, gallery: gallery, session: session, library: library)
+            guard !Task.isCancelled, isCurrent(context), singleMetadataRevision == revision else { return }
             var attempts = 0
-            while !model.pages.contains(where: { $0.index == target }), model.next != nil, attempts < 100 {
+            while !jumped, model.singlePage(at: target) == nil, model.next != nil, attempts < 100 {
                 guard !Task.isCancelled, isCurrent(context), singleMetadataRevision == revision,
                       neededSingleMetadataTarget == target else { return }
                 if model.loading { try? await Task.sleep(nanoseconds: 20_000_000); continue }
-                let count = model.pages.count, cursor = model.next
+                let cursor = model.next
                 attempts += 1
                 await model.more(gallery: gallery, session: session, library: library)
                 guard !Task.isCancelled, isCurrent(context), singleMetadataRevision == revision,
-                      neededSingleMetadataTarget == target || model.pages.contains(where: { $0.index == target }) else { return }
-                if model.pages.contains(where: { $0.index == target }) { break }
-                if model.error != nil || model.pages.count == count || model.next == cursor {
+                      neededSingleMetadataTarget == target || model.singlePage(at: target) != nil else { return }
+                if model.singlePage(at: target) != nil { break }
+                if model.error != nil || model.next == cursor {
                     singleMetadataError = model.error ?? "第 \(target) 页信息载入失败 请重试"
                     break
                 }
             }
             guard !Task.isCancelled, isCurrent(context), singleMetadataRevision == revision else { return }
             singleMetadataTask = nil
-            if model.pages.contains(where: { $0.index == target }) { singleMetadataError = nil; remember() }
+            if model.singlePage(at: target) != nil { singleMetadataError = nil; remember() }
             else if singleMetadataError == nil { singleMetadataError = "第 \(target) 页信息载入失败 请重试" }
             updateMedia()
         }
@@ -1121,7 +1155,7 @@ struct ReaderView: View {
     private func adjacentPage(by offset: Int) -> Int? {
         let target = current + offset
         guard target > 0, model.total.map({ target <= $0 }) ??
-            (model.next != nil || model.pages.contains(where: { $0.index == target })) else { return nil }
+            (model.next != nil || model.singlePage(at: target) != nil) else { return nil }
         return target
     }
 

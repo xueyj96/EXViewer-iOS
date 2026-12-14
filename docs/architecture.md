@@ -32,3 +32,7 @@ ExViewer 是支持 iOS 17 及以上版本的原生客户端。Xcode 的 App targ
 | Core 与界面 | 查询、解析和筛选规则优先由 Core 的现有单测保护。交互和返回从正式入口跑 App 回归。新增 Swift 文件由 [工程生成脚本](../scripts/generate-project.py) 纳入对应 target。 |
 
 [搜索与阅读加载设计](search-reader-performance.md)记录性能决策、失败回退与验证方式。
+
+## 阅读与下载的协作
+
+[Build 180 阅读与下载设计](ui-build180.md)说明在线目录和离线文件如何配合、跳页窗口的生命周期，以及逐页进度与持久化检查点的边界。

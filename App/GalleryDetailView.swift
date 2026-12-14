@@ -23,7 +23,11 @@ struct GalleryDetailView: View {
     @State private var failure: String?
     @State private var loadToken = UUID()
     @State private var web: WebDestination?
-    @State private var downloadOptions = false
+    @State private var showTorrents = false
+    @State private var confirmDownloadRemoval = false
+    @State private var removalTarget: GalleryDownloadVersions.Query?
+    @State private var downloadFeedback: String?
+    @State private var removingCopy = false
     @State private var lastBlockedTags: [GalleryTag] = []
     @State private var selectedTagIDs = Set<String>()
     @State private var originatingSearch: DetailSearchTarget?
@@ -50,7 +54,7 @@ struct GalleryDetailView: View {
     }
 
     private var favoriteFeedbackHidden: Bool {
-        !detailIsVisible || covered || externallyCovered || web != nil || downloadOptions
+        !detailIsVisible || covered || externallyCovered || web != nil || showTorrents
     }
 
     private var openingDetail: ReaderOpeningDetail? {
@@ -80,12 +84,6 @@ struct GalleryDetailView: View {
     private var downloadState: GalleryDownloadState {
         downloadVersions.downloadState(for: current.ref, library: library, session: session)
     }
-    private var canShowDownloadOptions: Bool {
-        switch downloadState {
-        case .downloading, .retry, .saved, .update: return true
-        case .ready: return detail != nil || library.download(for: current.ref) != nil
-        }
-    }
     private var selectedTags: [GalleryTag] { current.tags.filter { selectedTagIDs.contains($0.id) } }
     private var favoriteTitle: String { favoriteToggleTitle(favoriteState) }
     var body: some View {
@@ -104,9 +102,6 @@ struct GalleryDetailView: View {
                     detailLink(title: "站点原页", icon: "safari", identifier: "detail.site-page") {
                         web = .init(title: "画廊原网页", url: current.ref.url)
                     }
-                    detailLink(title: "本地下载", icon: "arrow.down.to.line", identifier: "detail.download") {
-                        downloadOptions = true
-                    }.disabled(!canShowDownloadOptions)
                 }
                 .padding(FeedChrome.panelSpacing)
                 .galleryDetailCard("detail.site-card", containsInsetCards: true)
@@ -146,7 +141,23 @@ struct GalleryDetailView: View {
             .onChange(of: gallery.id) { _, _ in clearTagSelection() }
             .onChange(of: current.tags) { _, tags in selectedTagIDs.formIntersection(Set(tags.map(\.id))) }
             .officialWebPage(item: $web, onDismiss: { Task { await load(refresh: true) } })
-            .navigationDestination(isPresented: $downloadOptions) { GalleryDownloadsView(gallery: current, versions: downloadVersions) }
+            .navigationDestination(isPresented: $showTorrents) { GalleryTorrentsView(gallery: current, session: session) }
+            .onChange(of: library.download(for: current.ref)?.error) { _, error in
+                if let error, detailIsVisible, !covered, !externallyCovered { downloadFeedback = error }
+            }
+            .appToast(message: $downloadFeedback, identifier: "detail.download-feedback")
+            .appConfirmationDialog("删除副本", message: "删除这部作品的本地副本", isPresented: $confirmDownloadRemoval,
+                                   confirm: "删除", cancel: "取消", identifier: "detail.remove-download") {
+                guard let target = removalTarget, target == downloadQuery,
+                      library.download(for: target.reference)?.status == .complete else { return }
+                removingCopy = true
+                Task {
+                    defer { removingCopy = false }
+                    guard target == downloadQuery, let record = library.download(for: target.reference),
+                          record.status == .complete else { return }
+                    if !(await downloads.remove([record.id])) { downloadFeedback = "删除失败" }
+                }
+            }
             .appToast(message: $favoriteFailure, identifier: "detail.favorite-error")
             .appToast(message: $tagFailure, identifier: "detail.tag-error")
             .appToast(message: failure, identifier: "detail.load-error")
@@ -345,7 +356,11 @@ struct GalleryDetailView: View {
         let hasLocalPages = library.readableDownload(for: current) != nil
         let readingTitle = onResumeReading != nil ? "返回阅读" :
             (library.snapshot.history.contains(where: { $0.id == gallery.id }) ? "继续阅读" : hasLocalPages ? "开始阅读" : "在线阅读")
-        let state = downloadState
+        let state: GalleryDownloadState
+        switch downloadState {
+        case .downloading(let record): state = .downloading(library.liveDownload(record))
+        case let other: state = other
+        }
         return HStack(spacing: FeedChrome.panelSpacing) {
             Button {
                 if let onResumeReading { onResumeReading() }
@@ -365,30 +380,73 @@ struct GalleryDetailView: View {
                 .accessibilityIdentifier("detail.site-favorite")
                 .accessibilityLabel(favoriteAccessibilityLabel)
                 .accessibilityValue(favoriteObservation.phase?.label ?? "")
-            Button {
-                switch downloadState {
-                case .ready: downloads.enqueue(current)
-                case .retry(let record): downloads.enqueue(record.gallery)
-                case .downloading, .saved: downloadOptions = true
-                case .update(let update): pendingOfflineUpdate = update
+            Group {
+                if case .saved = state {
+                    AppMenu { downloadMenu } label: { actionLabel(state.title, symbol: state.symbol) }
+                } else {
+                    Button {
+                        switch state {
+                        case .ready: downloads.enqueue(current)
+                        case .retry(let record): downloads.enqueue(record.gallery)
+                        case .downloading(let record): downloads.pause(record.id)
+                        case .saved: break
+                        case .update(let update): pendingOfflineUpdate = update
+                        }
+                    } label: {
+                        actionLabel(state.title, symbol: state.symbol, fallback: state.actionTitle)
+                    }
                 }
-            } label: { actionLabel(state.title, symbol: state.symbol) }
+            }
+            .disabled(removingCopy)
+            .background {
+                if case .downloading(let record) = state, let fraction = record.downloadFraction {
+                    GeometryReader { geometry in
+                        Color.accentColor.opacity(0.16).frame(width: geometry.size.width * fraction)
+                    }.clipShape(AppShape.control)
+                }
+            }
                 .buttonStyle(AppActionButtonStyle())
                 .frame(minWidth: 0, maxWidth: .infinity)
-                .accessibilityLabel(state.title).accessibilityValue(state.progress)
+                .accessibilityLabel(state.actionTitle).accessibilityValue(state.progress)
                 .accessibilityIdentifier("detail.download-action")
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("detail.actions")
     }
 
+    @ViewBuilder private var downloadMenu: some View {
+        AppMenuItem(title: "BT 种子") { showTorrents = true }
+            .accessibilityIdentifier("downloads.torrents")
+        if case .saved(let record) = downloadState {
+            AppMenuItem(title: "检查新版") {
+                Task {
+                    let query = downloadQuery
+                    await downloadVersions.refresh(current, query: query, session: session, force: true)
+                    guard query == downloadQuery else { return }
+                    switch downloadVersions.phase(for: query) {
+                    case .failed(let reason): downloadFeedback = reason
+                    case .ready(nil): downloadFeedback = "暂时无法确认版本"
+                    case .ready:
+                        if case .update(let plan) = downloadState { pendingOfflineUpdate = plan }
+                        else { downloadFeedback = "已是最新版" }
+                    default: break
+                    }
+                }
+            }
+            if onResumeReading == nil, record.gallery.ref == current.ref {
+                AppMenuItem(title: "删除副本", role: .destructive) {
+                    removalTarget = downloadQuery
+                    confirmDownloadRemoval = true
+                }.disabled(removingCopy)
+            }
+        }
+    }
+
     private var galleryMoreMenu: some View {
         AppMenu {
             AppMenuItem(title: "站点原网页", systemImage: "safari") { web = .init(title: "画廊原网页", url: current.ref.url) }
                 .accessibilityIdentifier("detail.more.site-page")
-            AppMenuItem(title: "下载", systemImage: "arrow.down") { downloadOptions = true }
-                .disabled(!canShowDownloadOptions)
-                .accessibilityIdentifier("detail.more.download")
+            downloadMenu
             AppMenuItem(title: library.containsReadLater(current) ? "移出稍后再读" : "加入稍后再读", systemImage: "text.badge.plus") {
                 library.toggleReadLater(current)
             }.accessibilityIdentifier("detail.local-bookmark")
@@ -467,10 +525,10 @@ struct GalleryDetailView: View {
         favoriteObservation.bind(favoriteClient(for: gallery, session: session), reference: gallery.ref,
                                  cache: session.favoriteStateCache, scope: GalleryFavoriteScope(gallery, session))
     }
-    private func actionLabel(_ title: String, symbol: String) -> some View {
+    private func actionLabel(_ title: String, symbol: String, fallback: String? = nil) -> some View {
         ViewThatFits(in: .horizontal) {
             Label(title, systemImage: symbol).fixedSize(horizontal: true, vertical: false)
-            Text(title).minimumScaleFactor(0.5)
+            Text(fallback ?? title).minimumScaleFactor(0.5)
         }
         .font(.footnote.weight(.medium))
         .lineLimit(1)

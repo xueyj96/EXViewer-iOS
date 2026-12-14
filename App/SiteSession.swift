@@ -26,6 +26,7 @@ struct PageReadScope: Hashable, Sendable {
     let owner: String
     let generation: UUID
     let preferences: UUID
+    var diskNamespace: Data? = nil
 }
 
 enum SiteRequestTimingPhase { case queue, request }
@@ -100,6 +101,7 @@ final class SafeRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable 
     private var cookies: [SessionCookie] = []
     private var activePageCookies: [SessionCookie] = []
     private var pagePreferences = UUID()
+    private var pageNamespace: Data?
     private let imagePages = SiteReadFlights<ImagePageKey, ImageSource>()
     private let metadataBatches = SiteReadFlights<MetadataKey, GalleryMetadata>()
     private let galleryDetails = SiteReadFlights<GalleryDetailKey, ReaderOpeningDetail>()
@@ -143,7 +145,13 @@ final class SafeRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable 
             activePageCookies = active
             pagePreferences = UUID()
         }
-        return PageReadScope(owner: owner, generation: generation, preferences: pagePreferences)
+        if !unchanged || pageNamespace == nil {
+            // Stable across launches only for the same effective session and settings.
+            let values = active.map { [$0.domain, $0.path, $0.name, $0.value] }
+            pageNamespace = (try? JSONEncoder().encode(values)).map { Data(SHA256.hash(data: $0)) }
+        }
+        return PageReadScope(owner: owner, generation: generation, preferences: pagePreferences,
+                             diskNamespace: pageNamespace)
     }
 
     init(qa: Bool = false, configuration: URLSessionConfiguration? = nil,

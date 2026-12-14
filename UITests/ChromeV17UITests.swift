@@ -428,18 +428,16 @@ final class ChromeV17UITests: XCTestCase {
             let app = launch(arguments)
             let card = app.buttons["gallery.open.1"]
             XCTAssertTrue(card.waitForExistence(timeout: 12)); card.tap()
-            let site = app.buttons["detail.site-page"], archive = app.buttons["detail.download"]
+            let site = app.buttons["detail.site-page"]
             let tabs = app.descendants(matching: .any)["main.tabs.compact"].firstMatch
             for _ in 0..<5 {
-                if archive.exists && archive.frame.maxY < tabs.frame.minY - 8 { break }
+                if site.exists && site.frame.maxY < tabs.frame.minY - 8 { break }
                 app.swipeUp()
             }
-            XCTAssertTrue(site.exists); XCTAssertTrue(archive.exists)
-            XCTAssertLessThan(archive.frame.maxY, tabs.frame.minY - 8, "Both rows must be scrollable fully above the floating tabs")
-            XCTAssertEqual(site.label, "站点原页"); XCTAssertEqual(archive.label, "本地下载")
-            XCTAssertEqual(site.frame.minX, archive.frame.minX, accuracy: 1)
-            XCTAssertEqual(site.frame.width, archive.frame.width, accuracy: 1)
-            XCTAssertGreaterThanOrEqual(site.frame.height, 44); XCTAssertGreaterThanOrEqual(archive.frame.height, 44)
+            XCTAssertTrue(site.exists)
+            XCTAssertLessThan(site.frame.maxY, tabs.frame.minY - 8)
+            XCTAssertEqual(site.label, "站点原页")
+            XCTAssertGreaterThanOrEqual(site.frame.height, 44)
             let shot = XCTAttachment(screenshot: app.screenshot()); shot.name = arguments.count == 1 ? "build27.detail-links.light" : "build27.detail-links.dark-large"
             shot.lifetime = .keepAlways; add(shot); app.terminate()
         }
